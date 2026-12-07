@@ -33,7 +33,12 @@ def generate_synthetic_telemetry(
 
 
 def causal_segmentation_and_features(df: pd.DataFrame) -> pd.DataFrame:
-    """Segment operating modes causally (past/present only) and compute lag/rolling features."""
+    """Validate chronological order, segment operating modes causally, and compute lag/rolling features."""
+    if not df["time"].is_monotonic_increasing:
+        raise ValueError("Input telemetry must be sorted in ascending chronological order by 'time'.")
+    if df["time"].duplicated().any():
+        raise ValueError("Input telemetry contains duplicate timestamps in 'time'.")
+
     out = df.copy()
     out["segment_id"] = (out["mode"] != out["mode"].shift(1)).cumsum()
     out["flow_lag1"] = out.groupby("segment_id")["flow"].shift(1)
@@ -60,6 +65,10 @@ def predict_residuals(
     df: pd.DataFrame, models: dict[str, LinearRegression], ewma_alpha: float = 0.25
 ) -> pd.DataFrame:
     """Predict healthy expected temperature per mode and compute causal EWMA residuals."""
+    missing_modes = set(df["mode"].unique()) - set(models.keys())
+    if missing_modes:
+        raise ValueError(f"Missing trained baseline model(s) for operating mode(s): {missing_modes}")
+
     out = df.copy()
     features = ["flow", "flow_lag1", "flow_roll3"]
     preds = np.zeros(len(out))
@@ -78,12 +87,16 @@ def predict_residuals(
 
 def estimate_ttf(time_arr: np.ndarray, res_arr: np.ndarray, threshold: float) -> float:
     """Estimate remaining hours until residual trajectory crosses failure threshold."""
-    if len(time_arr) < 3:
+    valid = np.isfinite(time_arr) & np.isfinite(res_arr)
+    t_clean = time_arr[valid]
+    r_clean = res_arr[valid]
+
+    if len(t_clean) < 3:
         return float(np.inf)
-    if res_arr[-1] >= threshold:
+    if r_clean[-1] >= threshold:
         return 0.0
-    slope, intercept = np.polyfit(time_arr, res_arr, 1)
-    current_t = float(time_arr[-1])
+    slope, intercept = np.polyfit(t_clean, r_clean, 1)
+    current_t = float(t_clean[-1])
     if slope <= 1e-6:
         return float(np.inf)
     t_fail = (threshold - intercept) / slope
@@ -92,43 +105,69 @@ def estimate_ttf(time_arr: np.ndarray, res_arr: np.ndarray, threshold: float) ->
 
 def evaluate_ttf_predictions(
     true_ttf: np.ndarray, pred_ttf: np.ndarray, late_penalty: float = 3.0
-) -> dict[str, float]:
-    """Compute asymmetric TTF error and explicit Prediction Coverage for finite true failures."""
+) -> dict[str, float | int]:
+    """Compute Conditional Asymmetric TTF Error alongside Prediction Coverage and Missed Failures."""
     true_failing = np.isfinite(true_ttf)
     if not np.any(true_failing):
-        return {"asym_error": float(np.nan), "coverage": 1.0, "missed_failures": 0}
+        return {
+            "cond_asym_error": float(np.nan),
+            "coverage": float(np.nan),
+            "missed_failures": 0,
+        }
 
     covered = true_failing & np.isfinite(pred_ttf)
     coverage = float(np.mean(np.isfinite(pred_ttf[true_failing])))
     missed_failures = int(np.sum(true_failing & ~np.isfinite(pred_ttf)))
 
     if not np.any(covered):
-        return {"asym_error": float(np.inf), "coverage": 0.0, "missed_failures": missed_failures}
+        return {
+            "cond_asym_error": float(np.inf),
+            "coverage": 0.0,
+            "missed_failures": missed_failures,
+        }
 
     diff = pred_ttf[covered] - true_ttf[covered]
     weights = np.where(diff > 0, late_penalty, 1.0)
-    asym_err = float(np.mean(weights * np.abs(diff)))
+    cond_asym_err = float(np.mean(weights * np.abs(diff)))
     return {
-        "asym_error": asym_err,
+        "cond_asym_error": cond_asym_err,
         "coverage": coverage,
         "missed_failures": missed_failures,
     }
 
 
-def compute_ttf_jitter(pred_ttf: np.ndarray) -> float:
-    """Measure step-to-step instability (jitter) across finite TTF predictions."""
-    finite_preds = pred_ttf[np.isfinite(pred_ttf)]
-    if len(finite_preds) < 2:
+def compute_ttf_jitter(pred_ttf: np.ndarray, time_arr: np.ndarray | None = None) -> float:
+    """Measure true step-to-step TTF instability after subtracting expected elapsed time delta_t.
+
+    Only adjacent finite predictions are evaluated so non-contiguous segments across np.inf gaps
+    are never bridged.
+    """
+    n = len(pred_ttf)
+    if n < 2:
         return 0.0
-    return float(np.mean(np.abs(np.diff(finite_preds))))
+
+    times = np.arange(n, dtype=float) if time_arr is None else np.asarray(time_arr, dtype=float)
+    adjacent_finite = np.isfinite(pred_ttf[:-1]) & np.isfinite(pred_ttf[1:])
+    if not np.any(adjacent_finite):
+        return 0.0
+
+    delta_ttf = pred_ttf[1:][adjacent_finite] - pred_ttf[:-1][adjacent_finite]
+    delta_t = times[1:][adjacent_finite] - times[:-1][adjacent_finite]
+    excess_variation = np.abs(delta_ttf + delta_t)
+    return float(np.mean(excess_variation))
 
 
-def false_breach_rate(true_ttf: np.ndarray, pred_ttf: np.ndarray, horizon: float = 24.0) -> float:
-    """Compute false alarm rate on right-censored (non-failing) cases."""
-    censored = np.isinf(true_ttf)
-    if not np.any(censored):
-        return 0.0
-    return float(np.mean(pred_ttf[censored] < horizon))
+def false_breach_rate(
+    true_ttf: np.ndarray, pred_ttf: np.ndarray, horizon: float = 24.0
+) -> dict[str, float | int]:
+    """Compute false alarm rate and sample count on valid right-censored (non-failing) cases."""
+    valid = ~np.isnan(true_ttf) & ~np.isnan(pred_ttf)
+    censored = valid & np.isinf(true_ttf)
+    n_evaluated = int(np.sum(censored))
+    if n_evaluated == 0:
+        return {"fbr": float(np.nan), "n_evaluated": 0}
+    fbr = float(np.mean(pred_ttf[censored] < horizon))
+    return {"fbr": fbr, "n_evaluated": n_evaluated}
 
 
 def run_walk_forward_backtest(
@@ -137,12 +176,12 @@ def run_walk_forward_backtest(
     end_hour: int = 148,
     threshold: float = 12.0,
     true_fail_hour: float | None = 148.0,
+    degradation_start: int = 100,
 ) -> pd.DataFrame:
-    """Run expanding-window walk-forward evaluation for both failing and right-censored assets."""
+    """Run expanding-window walk-forward evaluation on [degradation_start, t_now] for t_now in [start_hour, end_hour)."""
     records = []
     for t_now in range(start_hour, end_hour):
-        # Strictly causal slice: past & present observations only
-        history = df[(df["time"] >= 100) & (df["time"] <= t_now)]
+        history = df[(df["time"] >= degradation_start) & (df["time"] <= t_now)]
         raw_ttf = estimate_ttf(history["time"].to_numpy(), history["residual"].to_numpy(), threshold)
         smooth_ttf = estimate_ttf(
             history["time"].to_numpy(), history["smooth_residual"].to_numpy(), threshold
@@ -166,7 +205,6 @@ def generate_diagnostic_plots(
     """Save diagnostic plots for temperature tracking, residuals, and TTF trajectory comparison."""
     out_path = Path(output_dir)
 
-    # Plot 1: Actual vs Predicted Temperature & Residual Trajectory
     fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(10, 6), sharex=True)
     ax1.plot(scored_df["time"], scored_df["actual_temp"], label="Actual Temp", color="#1f77b4")
     ax1.plot(
@@ -201,9 +239,8 @@ def generate_diagnostic_plots(
     plt.savefig(out_path / "pipeline_diagnostics.png", dpi=150)
     plt.close(fig)
 
-    # Plot 2: Walk-Forward TTF Comparison (Early vs Late Zone)
     fig, ax = plt.subplots(figsize=(9, 4))
-    ax.plot(wf_failing["time"], wf_failing["true_ttf"], "k--", linewidth=2, label="True TTF")
+    ax.plot(wf_failing["time"], wf_failing["true_ttf"], "k--", linewidth=2, label="True TTF (Synthetic)")
     ax.plot(
         wf_failing["time"],
         wf_failing["raw_pred_ttf"],
@@ -238,13 +275,12 @@ def generate_diagnostic_plots(
 
 
 if __name__ == "__main__":
-    # 1. Failing asset scenario (degradation starts at t=100h, fails at t=148h)
+    # 1. Failing asset scenario (synthetic degradation at t=100h, assumed failure at t=148h)
     raw_df = generate_synthetic_telemetry(seed=42, include_degradation=True)
     feat_df = causal_segmentation_and_features(raw_df)
     models = fit_healthy_baseline(feat_df, healthy_train_end=80)
     scored_df = predict_residuals(feat_df, models, ewma_alpha=0.25)
 
-    # Separate Healthy Train (<80h) vs Healthy Validation (80h..99h)
     train_slice = scored_df[scored_df["time"] < 80]
     val_slice = scored_df[(scored_df["time"] >= 80) & (scored_df["time"] < 100)]
 
@@ -253,14 +289,15 @@ if __name__ == "__main__":
     val_rmse = root_mean_squared_error(val_slice["actual_temp"], val_slice["pred_temp"])
 
     wf_fail = run_walk_forward_backtest(scored_df, true_fail_hour=148.0)
+    t_eval = wf_fail["time"].to_numpy()
     raw_eval = evaluate_ttf_predictions(
         wf_fail["true_ttf"].to_numpy(), wf_fail["raw_pred_ttf"].to_numpy()
     )
     smooth_eval = evaluate_ttf_predictions(
         wf_fail["true_ttf"].to_numpy(), wf_fail["smooth_pred_ttf"].to_numpy()
     )
-    raw_jit = compute_ttf_jitter(wf_fail["raw_pred_ttf"].to_numpy())
-    smooth_jit = compute_ttf_jitter(wf_fail["smooth_pred_ttf"].to_numpy())
+    raw_jit = compute_ttf_jitter(wf_fail["raw_pred_ttf"].to_numpy(), t_eval)
+    smooth_jit = compute_ttf_jitter(wf_fail["smooth_pred_ttf"].to_numpy(), t_eval)
 
     # 2. Right-Censored (Healthy / No-Breach) asset scenario
     censored_raw = generate_synthetic_telemetry(seed=99, include_degradation=False)
@@ -275,15 +312,21 @@ if __name__ == "__main__":
         wf_censored["true_ttf"].to_numpy(), wf_censored["smooth_pred_ttf"].to_numpy(), horizon=24.0
     )
 
-    # 3. EWMA Alpha Sensitivity Analysis
-    print(f"Healthy Train MAE (<80h): {train_mae:.3f} | Healthy Val MAE (80-99h): {val_mae:.3f}, RMSE: {val_rmse:.3f}")
     print(
-        f"Raw TTF      -> Asym Error: {raw_eval['asym_error']:.2f}h | "
-        f"Coverage: {raw_eval['coverage']*100:.1f}% | Jitter: {raw_jit:.2f}h | Censored FBR: {raw_fbr*100:.1f}%"
+        f"Healthy Train MAE (<80h): {train_mae:.3f} | "
+        f"Healthy Val MAE (80-99h): {val_mae:.3f}, RMSE: {val_rmse:.3f}"
     )
     print(
-        f"Smoothed TTF -> Asym Error: {smooth_eval['asym_error']:.2f}h | "
-        f"Coverage: {smooth_eval['coverage']*100:.1f}% | Jitter: {smooth_jit:.2f}h | Censored FBR: {smooth_fbr*100:.1f}%"
+        f"Raw TTF      -> Cond Asym Error: {raw_eval['cond_asym_error']:.2f}h | "
+        f"Coverage: {raw_eval['coverage']*100:.1f}% (Missed: {raw_eval['missed_failures']}) | "
+        f"Horizon-Adj Jitter: {raw_jit:.2f}h | "
+        f"Censored FBR: {raw_fbr['fbr']*100:.1f}% (n={raw_fbr['n_evaluated']})"
+    )
+    print(
+        f"Smoothed TTF -> Cond Asym Error: {smooth_eval['cond_asym_error']:.2f}h | "
+        f"Coverage: {smooth_eval['coverage']*100:.1f}% (Missed: {smooth_eval['missed_failures']}) | "
+        f"Horizon-Adj Jitter: {smooth_jit:.2f}h | "
+        f"Censored FBR: {smooth_fbr['fbr']*100:.1f}% (n={smooth_fbr['n_evaluated']})"
     )
 
     print("\n--- EWMA Alpha Sensitivity (Walk-Forward Failing Scenario) ---")
@@ -293,8 +336,13 @@ if __name__ == "__main__":
         ev = evaluate_ttf_predictions(
             tmp_wf["true_ttf"].to_numpy(), tmp_wf["smooth_pred_ttf"].to_numpy()
         )
-        jit = compute_ttf_jitter(tmp_wf["smooth_pred_ttf"].to_numpy())
-        print(f"Alpha={alpha:.2f} -> Asym Error: {ev['asym_error']:.2f}h | Coverage: {ev['coverage']*100:.1f}% | Jitter: {jit:.2f}h")
+        jit = compute_ttf_jitter(
+            tmp_wf["smooth_pred_ttf"].to_numpy(), tmp_wf["time"].to_numpy()
+        )
+        print(
+            f"Alpha={alpha:.2f} -> Cond Asym Error: {ev['cond_asym_error']:.2f}h | "
+            f"Coverage: {ev['coverage']*100:.1f}% | Horizon-Adj Jitter: {jit:.2f}h"
+        )
 
     generate_diagnostic_plots(scored_df, wf_fail, threshold=12.0, output_dir=".")
     print("\nSaved diagnostic plots: pipeline_diagnostics.png, ttf_comparison.png")
